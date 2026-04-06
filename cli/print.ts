@@ -452,6 +452,84 @@ export function canBatchWith(
   )
 }
 
+type MutableMainThreadAgentOptions = {
+  systemPrompt?: string
+  userSpecifiedModel?: string
+}
+
+const HEADLESS_IGNORED_SYSTEM_SUBTYPES = new Set([
+  'session_state_changed',
+  'task_notification',
+  'task_started',
+  'task_progress',
+  'post_turn_summary',
+])
+
+function shutdownHeadlessWithStderr(
+  message: string,
+  reason?: Parameters<typeof gracefulShutdownSync>[1],
+): void {
+  process.stderr.write(message)
+  gracefulShutdownSync(1, reason)
+}
+
+function applyAgentSystemPrompt(
+  agent: AgentDefinition,
+  options: MutableMainThreadAgentOptions,
+): void {
+  if (options.systemPrompt || isBuiltInAgent(agent)) {
+    return
+  }
+
+  const agentSystemPrompt = agent.getSystemPrompt()
+  if (agentSystemPrompt) {
+    options.systemPrompt = agentSystemPrompt
+  }
+}
+
+function prependAgentInitialPrompt(
+  agent: AgentDefinition,
+  structuredIO: StructuredIO,
+): void {
+  if (agent.initialPrompt) {
+    structuredIO.prependUserMessage(agent.initialPrompt)
+  }
+}
+
+function applySdkMainThreadAgent(
+  agent: AgentDefinition,
+  options: MutableMainThreadAgentOptions,
+  structuredIO: StructuredIO,
+): void {
+  setMainThreadAgentType(agent.agentType)
+  applyAgentSystemPrompt(agent, options)
+
+  if (!options.userSpecifiedModel && agent.model && agent.model !== 'inherit') {
+    const agentModel = parseUserSpecifiedModel(agent.model)
+    setMainLoopModelOverride(agentModel)
+  }
+
+  prependAgentInitialPrompt(agent, structuredIO)
+}
+
+function shouldTrackHeadlessMessage(message: StdoutMessage): boolean {
+  switch (message.type) {
+    case 'control_response':
+    case 'control_request':
+    case 'control_cancel_request':
+    case 'stream_event':
+    case 'keep_alive':
+    case 'streamlined_text':
+    case 'streamlined_tool_use_summary':
+    case 'prompt_suggestion':
+      return false
+    case 'system':
+      return !HEADLESS_IGNORED_SYSTEM_SUBTYPES.has(message.subtype)
+    default:
+      return true
+  }
+}
+
 export async function runHeadless(
   inputPrompt: string | AsyncIterable<string>,
   getAppState: () => AppState,
@@ -565,22 +643,19 @@ export async function runHeadless(
   void initializeGrowthBook()
 
   if (options.resumeSessionAt && !options.resume) {
-    process.stderr.write(`Error: --resume-session-at requires --resume\n`)
-    gracefulShutdownSync(1)
+    shutdownHeadlessWithStderr(`Error: --resume-session-at requires --resume\n`)
     return
   }
 
   if (options.rewindFiles && !options.resume) {
-    process.stderr.write(`Error: --rewind-files requires --resume\n`)
-    gracefulShutdownSync(1)
+    shutdownHeadlessWithStderr(`Error: --rewind-files requires --resume\n`)
     return
   }
 
   if (options.rewindFiles && inputPrompt) {
-    process.stderr.write(
+    shutdownHeadlessWithStderr(
       `Error: --rewind-files is a standalone operation and cannot be used with a prompt\n`,
     )
-    gracefulShutdownSync(1)
     return
   }
 
@@ -601,11 +676,10 @@ export async function runHeadless(
   const sandboxUnavailableReason = SandboxManager.getSandboxUnavailableReason()
   if (sandboxUnavailableReason) {
     if (SandboxManager.isSandboxRequired()) {
-      process.stderr.write(
+      shutdownHeadlessWithStderr(
         `\nError: sandbox required but unavailable: ${sandboxUnavailableReason}\n` +
           `  sandbox.failIfUnavailable is set — refusing to start without a working sandbox.\n\n`,
       )
-      gracefulShutdownSync(1)
       return
     }
     process.stderr.write(
@@ -619,8 +693,10 @@ export async function runHeadless(
     try {
       await SandboxManager.initialize(structuredIO.createSandboxAskCallback())
     } catch (err) {
-      process.stderr.write(`\n❌ Sandbox Error: ${errorMessage(err)}\n`)
-      gracefulShutdownSync(1, 'other')
+      shutdownHeadlessWithStderr(
+        `\n❌ Sandbox Error: ${errorMessage(err)}\n`,
+        'other',
+      )
       return
     }
   }
@@ -714,13 +790,7 @@ export async function runHeadless(
     )
     if (restoredAgent) {
       setAppState(prev => ({ ...prev, agent: restoredAgent.agentType }))
-      // Apply the agent's system prompt for non-built-in agents (mirrors main.tsx initial --agent path)
-      if (!options.systemPrompt && !isBuiltInAgent(restoredAgent)) {
-        const agentSystemPrompt = restoredAgent.getSystemPrompt()
-        if (agentSystemPrompt) {
-          options.systemPrompt = agentSystemPrompt
-        }
-      }
+      applyAgentSystemPrompt(restoredAgent, options)
       // Re-persist agent setting so future resumes maintain the agent
       saveAgentSetting(restoredAgent.agentType)
     }
@@ -742,10 +812,9 @@ export async function runHeadless(
     )
 
     if (!targetMessage || targetMessage.type !== 'user') {
-      process.stderr.write(
+      shutdownHeadlessWithStderr(
         `Error: --rewind-files requires a user message UUID, but ${options.rewindFiles} is not a user message in this session\n`,
       )
-      gracefulShutdownSync(1)
       return
     }
 
@@ -757,8 +826,9 @@ export async function runHeadless(
       false,
     )
     if (!result.canRewind) {
-      process.stderr.write(`Error: ${result.error || 'Unexpected error'}\n`)
-      gracefulShutdownSync(1)
+      shutdownHeadlessWithStderr(
+        `Error: ${result.error || 'Unexpected error'}\n`,
+      )
       return
     }
 
@@ -777,18 +847,16 @@ export async function runHeadless(
   const isUsingSdkUrl = Boolean(options.sdkUrl)
 
   if (!inputPrompt && !hasValidResumeSessionId && !isUsingSdkUrl) {
-    process.stderr.write(
+    shutdownHeadlessWithStderr(
       `Error: Input must be provided either through stdin or as a prompt argument when using --print\n`,
     )
-    gracefulShutdownSync(1)
     return
   }
 
   if (options.outputFormat === 'stream-json' && !options.verbose) {
-    process.stderr.write(
+    shutdownHeadlessWithStderr(
       'Error: When using --print, --output-format=stream-json requires --verbose\n',
     )
-    gracefulShutdownSync(1)
     return
   }
 
@@ -889,24 +957,7 @@ export async function runHeadless(
     // SDK-only system events are excluded so lastMessage stays at the result
     // (session_state_changed(idle) and any late task_notification drain after
     // result in the finally block).
-    if (
-      message.type !== 'control_response' &&
-      message.type !== 'control_request' &&
-      message.type !== 'control_cancel_request' &&
-      !(
-        message.type === 'system' &&
-        (message.subtype === 'session_state_changed' ||
-          message.subtype === 'task_notification' ||
-          message.subtype === 'task_started' ||
-          message.subtype === 'task_progress' ||
-          message.subtype === 'post_turn_summary')
-      ) &&
-      message.type !== 'stream_event' &&
-      message.type !== 'keep_alive' &&
-      message.type !== 'streamlined_text' &&
-      message.type !== 'streamlined_tool_use_summary' &&
-      message.type !== 'prompt_suggestion'
-    ) {
+    if (shouldTrackHeadlessMessage(message)) {
       if (needsFullArray) {
         messages.push(message)
       }
@@ -4310,14 +4361,12 @@ export function getCanUseToolFn(
       ) as PermissionPromptTool | undefined
       if (!permissionPromptTool) {
         const error = `Error: MCP tool ${permissionPromptToolName} (passed via --permission-prompt-tool) not found. Available MCP tools: ${mcpTools.map(t => t.name).join(', ') || 'none'}`
-        process.stderr.write(`${error}\n`)
-        gracefulShutdownSync(1)
+        shutdownHeadlessWithStderr(`${error}\n`)
         throw new Error(error)
       }
       if (!permissionPromptTool.inputJSONSchema) {
         const error = `Error: tool ${permissionPromptToolName} (passed via --permission-prompt-tool) must be an MCP tool`
-        process.stderr.write(`${error}\n`)
-        gracefulShutdownSync(1)
+        shutdownHeadlessWithStderr(`${error}\n`)
         throw new Error(error)
       }
       resolved = createCanUseToolWithPermissionPrompt(permissionPromptTool)
@@ -4391,38 +4440,14 @@ async function handleInitializeRequest(
     const alreadyResolved = getMainThreadAgentType() === options.agent
     const mainThreadAgent = agents.find(a => a.agentType === options.agent)
     if (mainThreadAgent && !alreadyResolved) {
-      // Update the main thread agent type in bootstrap state
-      setMainThreadAgentType(mainThreadAgent.agentType)
-
-      // Apply the agent's system prompt if user hasn't specified a custom one
-      // SDK agents are always custom agents (not built-in), so getSystemPrompt() takes no args
-      if (!options.systemPrompt && !isBuiltInAgent(mainThreadAgent)) {
-        const agentSystemPrompt = mainThreadAgent.getSystemPrompt()
-        if (agentSystemPrompt) {
-          options.systemPrompt = agentSystemPrompt
-        }
-      }
-
-      // Apply the agent's model if user didn't specify one and agent has a model
-      if (
-        !options.userSpecifiedModel &&
-        mainThreadAgent.model &&
-        mainThreadAgent.model !== 'inherit'
-      ) {
-        const agentModel = parseUserSpecifiedModel(mainThreadAgent.model)
-        setMainLoopModelOverride(agentModel)
-      }
-
       // SDK-defined agents arrive via init, so main.tsx's lookup missed them.
-      if (mainThreadAgent.initialPrompt) {
-        structuredIO.prependUserMessage(mainThreadAgent.initialPrompt)
-      }
+      applySdkMainThreadAgent(mainThreadAgent, options, structuredIO)
     } else if (mainThreadAgent?.initialPrompt) {
       // Filesystem-defined agent (alreadyResolved by main.tsx). main.tsx
       // handles initialPrompt for the string inputPrompt case, but when
       // inputPrompt is an AsyncIterable (SDK stream-json), it can't
       // concatenate — fall back to prependUserMessage here.
-      structuredIO.prependUserMessage(mainThreadAgent.initialPrompt)
+      prependAgentInitialPrompt(mainThreadAgent, structuredIO)
     }
   }
 
